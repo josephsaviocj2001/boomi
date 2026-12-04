@@ -1,0 +1,134 @@
+# Builds the BOOMI debug APK on GitHub's servers.
+# The project is uploaded as one zip at the top of this repository (BOOMI-....zip).
+# Fixes are uploaded as fix-1.zip, fix-2.zip, ... (same folder layout as the project); they are
+# unzipped over the project in number order. A file named DELETE.txt inside a fix zip lists paths to remove.
+# Results: branch "build-status" (result.txt, errors.txt, build-tail.log); on success a Release with app-debug.apk.
+name: Build debug APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        id: unpack
+        run: |
+          ZIP=$(ls BOOMI*.zip 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$ZIP" ]; then
+            echo "No project zip in the repository yet - nothing to build."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Using $ZIP"
+          mkdir -p work
+          unzip -q "$ZIP" -d work
+          ROOT=$(dirname "$(find work -maxdepth 3 -name settings.gradle.kts | head -1)")
+          echo "Project root: $ROOT"
+          FIXES=""
+          for fz in $(ls fix-*.zip 2>/dev/null | sort -V); do
+            echo "Applying $fz"; FIXES="$FIXES $fz"
+            rm -rf fixtmp && mkdir fixtmp && unzip -q "$fz" -d fixtmp
+            if [ -f fixtmp/DELETE.txt ]; then
+              while read -r p; do [ -n "$p" ] && rm -rf "$ROOT/$p" && echo "  deleted $p"; done < fixtmp/DELETE.txt
+              rm fixtmp/DELETE.txt
+            fi
+            (cd fixtmp && find . -type f) | while read -r f; do echo "  updated ${f#./}"; done
+            cp -a fixtmp/. "$ROOT"/
+          done
+          echo "fixes=$FIXES" >> "$GITHUB_OUTPUT"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        if: steps.unpack.outputs.found == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        if: steps.unpack.outputs.found == 'true'
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        if: steps.unpack.outputs.found == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build debug APK
+        id: build
+        if: steps.unpack.outputs.found == 'true'
+        run: |
+          cd "${{ steps.unpack.outputs.root }}"
+          chmod +x ./gradlew
+          set +e
+          ./gradlew assembleDebug --stacktrace --no-daemon > "$GITHUB_WORKSPACE/build.log" 2>&1
+          code=$?
+          tail -150 "$GITHUB_WORKSPACE/build.log"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+      - name: Write and publish build status
+        if: always() && steps.unpack.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ROOT="${{ steps.unpack.outputs.root }}"
+          APK="$ROOT/app/build/outputs/apk/debug/app-debug.apk"
+          mkdir -p status
+          {
+            echo "run: ${{ github.run_number }}"
+            echo "commit: ${{ github.sha }}"
+            echo "zip: ${{ steps.unpack.outputs.zip }}"
+            echo "fixes applied: ${{ steps.unpack.outputs.fixes }}"
+            echo "time: $(date -u +%FT%TZ)"
+            echo "gradle exit code: ${{ steps.build.outputs.code }}"
+            if [ "${{ steps.build.outputs.code }}" = "0" ] && [ -f "$APK" ]; then
+              echo "result: SUCCESS"
+              echo "apk bytes: $(stat -c%s "$APK")"
+              echo "apk sha256: $(sha256sum "$APK" | cut -d' ' -f1)"
+              "$ANDROID_HOME"/build-tools/*/aapt2 dump badging "$APK" 2>/dev/null | grep -E "^(package|sdkVersion|targetSdkVersion|application-label|launchable-activity)" || true
+            else
+              echo "result: FAILED"
+            fi
+          } > status/result.txt
+          touch build.log
+          grep -nE "^e: |^w: .*(deprecated)?|error:|What went wrong|FAILURE|Unresolved reference|Execution failed|> Could not|> Task .* FAILED" build.log | grep -v "^[0-9]*:w: " | head -400 > status/errors.txt || true
+          tail -400 build.log > status/build-tail.log
+          cat status/result.txt
+          cd status
+          git init -q -b build-status
+          git add .
+          git -c user.name="boomi-ci" -c user.email="ci@users.noreply.github.com" commit -qm "Build #${{ github.run_number }}"
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" build-status
+          cd ..
+          if grep -q "result: SUCCESS" status/result.txt; then
+            cp "$APK" app-debug.apk
+            gh release create "build-${{ github.run_number }}" app-debug.apk \
+              --repo "$GITHUB_REPOSITORY" --target "${{ github.sha }}" \
+              --title "BOOMI debug APK (build ${{ github.run_number }})" \
+              --notes "Debug APK built by GitHub Actions from ${{ steps.unpack.outputs.zip }} plus fix zips:${{ steps.unpack.outputs.fixes }}. Not yet tested on a tablet."
+          fi
+
+      - name: Upload APK
+        if: steps.build.outputs.code == '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: boomi-debug-apk
+          path: ${{ steps.unpack.outputs.root }}/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Fail the job if the build failed
+        if: steps.unpack.outputs.found == 'true' && steps.build.outputs.code != '0'
+        run: exit 1
